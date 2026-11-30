@@ -68,6 +68,13 @@ func exitCode(err error) int {
     return 0
 }
 
+// removes a temp file of a job; a failure is logged (a file left behind holds the data of the job)
+func removeTemp(fn string) {
+    if err := os.Remove(fn); err != nil && !os.IsNotExist(err) {
+        slog.Error("removeTemp: could not remove temp file", "file", fn, "error", err)
+    }
+}
+
 func Infof(format string, args ...any) {
     slog.Default().Info(fmt.Sprintf(format, args...))
 }
@@ -117,18 +124,23 @@ func ExecuteCommand(wid int, request JobRequest) ([]byte, int, []byte, []byte) {
         return []byte{}, -1, []byte(err.Error()), []byte{}
     }
 
+    // closed at once: the command writes and reads them by name, and on Windows a file still open cannot be removed
+    // (os.Remove failed silently and every job left its two files in the temp folder, e.g. C:\Windows\SystemTemp)
+    fReq.Close()
+    defer removeTemp(fReq.Name())
+
     fRes, err := os.CreateTemp("", fnprefix+"res_")
     if err != nil {
         slog.Error("ExecuteCommand: failed to create response temp file", "error", err)
         return []byte{}, -1, []byte(err.Error()), []byte{}
     }
-    slog.Info("ExecuteCommand: created temp files", "worker", wid_s, 
-        "request.Id", request.Id, 
-        "request_fn", fReq.Name(), 
-        "response_fn",fRes.Name())
+    fRes.Close()
+    defer removeTemp(fRes.Name())
 
-    defer os.Remove(fReq.Name()) // clean up
-    defer os.Remove(fRes.Name()) // clean up
+    slog.Info("ExecuteCommand: created temp files", "worker", wid_s,
+        "request.Id", request.Id,
+        "request_fn", fReq.Name(),
+        "response_fn",fRes.Name())
 
     err = os.WriteFile(fReq.Name(), request.Data,  0666)
     if err != nil {
