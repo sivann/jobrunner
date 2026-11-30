@@ -5,7 +5,7 @@ GOARCH:=$(shell go env GOARCH)
 BIN=bin/
 
 build: 
-	go build -o ${BIN}/jobrunner${SFX}  cmd/jobrunner/jobrunner.go
+	go build -ldflags "-X main.Version=$(shell git describe --tags --always --dirty)" -o ${BIN}/jobrunner${SFX}  cmd/jobrunner/jobrunner.go
 	go build -o ${BIN}/waitforfile${SFX} cmd/waitforfile/waitforfile.go 
 
 linux:

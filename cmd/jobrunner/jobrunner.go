@@ -49,15 +49,18 @@ type metrics struct {
 type JobPayload struct {
     Request  JobRequest
     JobReady chan JobResult
+    Queued   time.Time // when the payload handler put it in the queue
+    Remote   string    // the client address, for the log
 }
 
 var (
     NumWorkers        = 3 //os.Getenv("JOBRUNNER_NUM_WORKERS")
-    JobQueueCap       = NumWorkers * 10
+    JobQueueCap       = 0 // jobs waiting for a worker: JOBRUNNER_QUEUE_CAPACITY, else 10 per worker (set in main)
     HttpListenAddress = "127.0.0.1"
     HttpListenPort    = "8080"
     TotalJobs         = uint64(0)
     JrPassword        = ""
+    Version           = "dev" // set by the build: -ldflags "-X main.Version=$(git describe --tags)"
 )
 
 
@@ -66,6 +69,11 @@ func exitCode(err error) int {
         return e.ExitCode()
     }
     return 0
+}
+
+// rounds to 2 decimals, for the log
+func round2(f float64) float64 {
+    return float64(int64(f*100+0.5)) / 100
 }
 
 // removes a temp file of a job; a failure is logged (a file left behind holds the data of the job)
@@ -158,6 +166,24 @@ func ExecuteCommand(wid int, request JobRequest) ([]byte, int, []byte, []byte) {
     cmd.Stdout = &outb
     cmd.Stderr = &errb
 
+    // a job that does not end (e.g. a dialog of the program waiting for a click) is logged every minute
+    started := time.Now()
+    done := make(chan struct{})
+    defer close(done) // the watcher ends with this function, however it returns (even on a panic)
+    go func() {
+        t := time.NewTicker(60 * time.Second)
+        defer t.Stop()
+        for {
+            select {
+            case <-done:
+                return
+            case <-t.C:
+                slog.Warn("ExecuteCommand: job still running", "worker", wid, "request.Id", request.Id,
+                    "running_sec", int(time.Since(started).Seconds()))
+            }
+        }
+    }()
+
     err = cmd.Run()
     if err != nil {
         slog.Error("ExecuteCommand: ignoring cmd.Run() error.", "error", err)
@@ -170,6 +196,11 @@ func ExecuteCommand(wid int, request JobRequest) ([]byte, int, []byte, []byte) {
     error_txt := errb.Bytes()
     Infof("ExecuteCommand: stdout:[%s]\nstderr:[%s]\nexitStatus:[%d]", output_txt, error_txt, exitStatus)
     data, err := os.ReadFile(fRes.Name())
+    if err != nil {
+        slog.Error("ExecuteCommand: could not read the result file", "worker", wid, "request.Id", request.Id, "file", fRes.Name(), "error", err)
+    } else if len(data) == 0 {
+        slog.Warn("ExecuteCommand: the command left an empty result", "worker", wid, "request.Id", request.Id, "exit_status", exitStatus)
+    }
 
     Infof("ExecuteCommand: work done, worker=%v request data_length=%d, result data_length=%d res_file=%s\n", wid, len(request.Data), len(data), fRes.Name())
 
@@ -191,6 +222,10 @@ func worker(wid int, jobs chan JobPayload, m metrics) {
         jres := JobResult{Data: result_data, ExitStatus: result_status, Output: output_txt, Error: error_txt, ElapsedSec: elapsed.Seconds(), Wid: wid}
 
         slog.Info("worker returning data to Jobready channel.", "wid", wid, "result_length", len(result_data))
+        // one line per job, for troubleshooting
+        slog.Info("job done", "request.Id", jpl.Request.Id, "worker", wid, "client", jpl.Remote,
+            "queue_wait_sec", round2(start.Sub(jpl.Queued).Seconds()), "run_sec", round2(elapsed.Seconds()), "queue_length", len(jobs),
+            "exit_status", result_status, "request_length", len(jpl.Request.Data), "result_length", len(result_data))
         jpl.JobReady <- jres // return result to payload handler
     }
 }
@@ -209,14 +244,14 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
         err := decoder.Decode(&jobreq)
 
         if err != nil {
-            slog.Error("payloadHandler: error decoding json", "error", err)
+            slog.Error("payloadHandler: error decoding json", "client", r.RemoteAddr, "error", err)
             w.WriteHeader(http.StatusBadRequest)
             return
         }
 
         request_jrpass := r.Header.Get("X-JR-PASSWORD")
         if strings.Trim(request_jrpass,"\r\n") != strings.Trim(JrPassword, "\r\n") {
-            log.Println("Invalid password supplied in X-JR-PASSWORD header")
+            slog.Warn("payloadHandler: invalid password supplied in X-JR-PASSWORD header", "client", r.RemoteAddr)
             w.WriteHeader(http.StatusUnauthorized)
             w.Write([]byte("Invalid password supplied in X-JR-PASSWORD header\n"))
             return
@@ -227,7 +262,7 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
 
         // some json validation
         if len(jobreq.Id) == 0 {
-            log.Println("Json key 'id' missing or empty")
+            slog.Warn("payloadHandler: json key 'id' missing or empty", "client", r.RemoteAddr)
             w.WriteHeader(http.StatusBadRequest)
             w.Write([]byte("Json key 'id' missing or empty\n"))
             return
@@ -235,7 +270,7 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
 
 
         if len(jobreq.Data) == 0 {
-            log.Println("Json key 'data'  missing or empty")
+            slog.Warn("payloadHandler: json key 'data' missing or empty", "client", r.RemoteAddr, "request.Id", jobreq.Id)
             w.WriteHeader(http.StatusBadRequest)
             w.Write([]byte("Json key 'data' missing or empty\n"))
             return
@@ -253,16 +288,16 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
         jobid := jobreq.Id
 
         if len(jobs) >= JobQueueCap {
-            slog.Error("payloadHandler: denying request, job queue too large.", "queue_length", len(jobs), "jobid", jobid)
+            slog.Error("payloadHandler: denying request, job queue too large.", "queue_length", len(jobs), "jobid", jobid, "client", r.RemoteAddr)
             w.WriteHeader(http.StatusServiceUnavailable)
             fmt.Fprintf(w, "job queue too large (%d)\n", len(jobs))
             return
         }
 
         //data seems valid
-        jp := JobPayload{Request: jobreq, JobReady: make(chan JobResult)}
+        jp := JobPayload{Request: jobreq, JobReady: make(chan JobResult), Queued: time.Now(), Remote: r.RemoteAddr}
 
-        Infof("payloadHandler: sending job [%v] with request.data length:%d to jobs channel, a worker will pick it up\n", jobid, len(jobreq.Data))
+        Infof("payloadHandler: sending job [%v] with request.data length:%d to jobs channel (queue length %d), a worker will pick it up\n", jobid, len(jobreq.Data), len(jobs))
 
         //send to worker
         jobs <- jp
@@ -278,7 +313,10 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
         Infof("payloadHandler: returning to client JobReady received from worker, length: %v", len(string(jr_j[:])))
         w.Header().Set("Content-Type", "application/json")
         w.WriteHeader(http.StatusOK)
-        w.Write(jr_j)
+        if _, err := w.Write(jr_j); err != nil {
+            // e.g. the client gave up waiting (its timeout) before the job ended
+            slog.Error("payloadHandler: could not send the result to the client", "request.Id", jobid, "client", r.RemoteAddr, "error", err)
+        }
         fmt.Fprintf(w, "\n")
     }
 }
@@ -297,7 +335,11 @@ func statusHandler(jobs chan JobPayload) http.HandlerFunc {
 func EnvConf(env_varname string, default_value string) string {
     env_value, isset := os.LookupEnv(env_varname)
     if isset {
-        Infof("EnvConf: using  %s=%s env variable.", env_varname, env_value)
+        shown := env_value
+        if strings.Contains(env_varname, "PASSWORD") {
+            shown = "(set, not shown)"
+        }
+        Infof("EnvConf: using  %s=%s env variable.", env_varname, shown)
         return env_value
     } else {
         Infof("EnvConf: %s not set, using default (%s).", env_varname, default_value)
@@ -314,13 +356,17 @@ func main() {
     m := PrometheusMetrics(preg)
 
     //jobs channel to send jobs requests from http handlers to workers
-    jobs := make(chan JobPayload, JobQueueCap)
 
 
     NumWorkers,_ = strconv.Atoi(EnvConf("JOBRUNNER_NUM_WORKERS", strconv.Itoa(NumWorkers)))
     HttpListenPort = EnvConf("JOBRUNNER_HTTP_LISTEN_PORT", HttpListenPort)
     HttpListenAddress = EnvConf("JOBRUNNER_HTTP_LISTEN_ADDRESS", HttpListenAddress)
     JrPassword = EnvConf("JOBRUNNER_PASSWORD", JrPassword)
+    JobQueueCap, _ = strconv.Atoi(EnvConf("JOBRUNNER_QUEUE_CAPACITY", strconv.Itoa(NumWorkers*10)))
+
+    //jobs channel to send jobs requests from http handlers to workers; its length is the queue (after the workers
+    //count is known: before, the capacity was always 10 x the default 3 workers)
+    jobs := make(chan JobPayload, JobQueueCap)
 
 
     //validate JOBRUNNER_CMD
@@ -335,6 +381,9 @@ func main() {
     }
     Infof("path for JOBRUNNER_CMD: %s\n", path)
 
+    slog.Info("main: jobrunner", "version", Version, "workers", NumWorkers, "listen", HttpListenAddress+":"+HttpListenPort,
+        "queue_capacity", JobQueueCap, "temp_dir", os.TempDir())
+
     //start worker
     for w := 1; w <= NumWorkers; w++ {
         slog.Info("main: starting worker", "workerID", w)
@@ -346,19 +395,22 @@ func main() {
         http.HandleFunc("/status", statusHandler(jobs))
         http.Handle("/metrics", promhttp.HandlerFor(preg, promhttp.HandlerOpts{Registry: preg}))
 
+        slog.Info("Starting listening for payload messages.", "address", HttpListenAddress, "port", HttpListenPort)
         err := http.ListenAndServe(HttpListenAddress+":"+HttpListenPort, nil)
-        if err != nil {
-            slog.Info("Starting listening for payload messages.", "port", HttpListenPort)
-        } else {
-            slog.Error("An error occured while starting payload server", "error", err.Error())
-        }
+        // it returns only on an error (e.g. the port is taken): exit, so the service manager restarts it instead of
+        // a jobrunner that runs without listening
+        slog.Error("An error occured while starting payload server, exiting", "error", err)
+        os.Exit(1)
     }()
 
-    //loop and log queue length
-    for {
+    //loop: the queue length to the metrics every 2 s, and to the log every 30 s while jobs wait (nothing when empty)
+    for n := 0; ; n++ {
         time.Sleep(time.Duration(2000) * time.Millisecond)
-        m.QueuedJobs.Set(float64(len(jobs)))
-        //slog.Info("main loop", "queue_length", len(jobs))
+        q := len(jobs)
+        m.QueuedJobs.Set(float64(q))
+        if q > 0 && n%15 == 0 {
+            slog.Info("main: jobs waiting for a worker", "queue_length", q, "queue_capacity", JobQueueCap)
+        }
     }
 
 }
