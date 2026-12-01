@@ -35,12 +35,16 @@ type JobResult struct {
 }
 
 type StatusResponse struct {
-    QueuedJobs int    `json:"queued_jobs"`
-    TotalJobs  uint64 `json:"total_jobs"`
+    QueuedJobs    int    `json:"queued_jobs"`
+    RunningJobs   int64  `json:"running_jobs"`
+    QueueCapacity int    `json:"queue_capacity"`
+    TotalJobs     uint64 `json:"total_jobs"`
 }
 
 type metrics struct {
-    QueuedJobs  prometheus.Gauge
+    QueuedJobs    prometheus.Gauge
+    RunningJobs   prometheus.Gauge
+    QueueCapacity prometheus.Gauge
     TotalJobs   *prometheus.CounterVec
     JobDuration *prometheus.SummaryVec
 }
@@ -59,6 +63,7 @@ var (
     HttpListenAddress = "127.0.0.1"
     HttpListenPort    = "8080"
     TotalJobs         = uint64(0)
+    RunningJobs       = int64(0) // jobs a worker is running now (atomic)
     JrPassword        = ""
     Version           = "dev" // set by the build: -ldflags "-X main.Version=$(git describe --tags)"
 )
@@ -93,6 +98,14 @@ func PrometheusMetrics(reg prometheus.Registerer) *metrics {
             Name: "queued_jobs",
             Help: "Jobs queued in worker queue.",
         }),
+        RunningJobs: prometheus.NewGauge(prometheus.GaugeOpts{
+            Name: "running_jobs",
+            Help: "Jobs a worker is running now.",
+        }),
+        QueueCapacity: prometheus.NewGauge(prometheus.GaugeOpts{
+            Name: "queue_capacity",
+            Help: "Jobs the queue holds; a job beyond it is refused.",
+        }),
         TotalJobs: prometheus.NewCounterVec(
             prometheus.CounterOpts{
                 Name: "total_jobs",
@@ -109,6 +122,8 @@ func PrometheusMetrics(reg prometheus.Registerer) *metrics {
         ),
     }
     reg.MustRegister(m.QueuedJobs)
+    reg.MustRegister(m.RunningJobs)
+    reg.MustRegister(m.QueueCapacity)
     reg.MustRegister(m.TotalJobs)
     reg.MustRegister(m.JobDuration)
     return m
@@ -214,7 +229,9 @@ func worker(wid int, jobs chan JobPayload, m metrics) {
         atomic.AddUint64(&TotalJobs, 1)
 
         start := time.Now()
+        m.RunningJobs.Set(float64(atomic.AddInt64(&RunningJobs, 1)))
         result_data, result_status, output_txt, error_txt := ExecuteCommand(wid, jpl.Request)
+        m.RunningJobs.Set(float64(atomic.AddInt64(&RunningJobs, -1)))
         elapsed := time.Since(start)
         m.JobDuration.WithLabelValues(strconv.Itoa(wid)).Observe(float64(elapsed.Seconds()))
         m.TotalJobs.WithLabelValues(strconv.Itoa(wid)).Inc()
@@ -322,7 +339,8 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
 }
 func statusHandler(jobs chan JobPayload) http.HandlerFunc {
     return func(w http.ResponseWriter, r *http.Request) {
-        sr := StatusResponse{QueuedJobs: len(jobs), TotalJobs: TotalJobs}
+        sr := StatusResponse{QueuedJobs: len(jobs), RunningJobs: atomic.LoadInt64(&RunningJobs), QueueCapacity: cap(jobs),
+            TotalJobs: atomic.LoadUint64(&TotalJobs)}
         sr_j, _ := json.Marshal(sr)
 
         w.Header().Set("Content-Type", "application/json")
@@ -367,6 +385,7 @@ func main() {
     //jobs channel to send jobs requests from http handlers to workers; its length is the queue (after the workers
     //count is known: before, the capacity was always 10 x the default 3 workers)
     jobs := make(chan JobPayload, JobQueueCap)
+    m.QueueCapacity.Set(float64(cap(jobs)))
 
 
     //validate JOBRUNNER_CMD
