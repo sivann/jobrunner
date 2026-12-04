@@ -145,9 +145,28 @@ type JobQueue struct {
     mu      sync.Mutex
     waiting []string
     running map[string]int // id -> workers running a job with this id (ids come from the clients and may repeat)
+    changed chan struct{}  // closed (and replaced) when the order changes: wakes the streams of /payload
 }
 
-var Queue = JobQueue{running: map[string]int{}}
+var Queue = NewJobQueue()
+
+// makes an empty queue; takes nothing, returns it
+func NewJobQueue() *JobQueue {
+    return &JobQueue{running: map[string]int{}, changed: make(chan struct{})}
+}
+
+// wakes everyone waiting on Changed(); called under the lock
+func (q *JobQueue) notify() {
+    close(q.changed)
+    q.changed = make(chan struct{})
+}
+
+// a channel that closes at the next change of the order; takes nothing, returns it
+func (q *JobQueue) Changed() <-chan struct{} {
+    q.mu.Lock()
+    defer q.mu.Unlock()
+    return q.changed
+}
 
 // puts a job in the channel and its id in the list, if the channel has room; takes the channel and the job, returns
 // false when the queue is full. Under the lock the send does not block: only this function sends, and it checked the room
@@ -161,6 +180,7 @@ func (q *JobQueue) Enqueue(jobs chan JobPayload, jp JobPayload) bool {
 
     q.waiting = append(q.waiting, jp.Request.Id)
     jobs <- jp
+    q.notify()
     return true
 }
 
@@ -176,6 +196,7 @@ func (q *JobQueue) Started(id string) {
         }
     }
     q.running[id]++
+    q.notify()
 }
 
 // the worker finished the job with this id; takes the id
@@ -201,6 +222,72 @@ func (q *JobQueue) Position(id string) (int, bool) {
         }
     }
     return 0, q.running[id] > 0
+}
+
+// writes one server-sent event and sends it at once; takes the writer, the event name and its data (one line), returns
+// the write error (e.g. the client left)
+func writeEvent(w http.ResponseWriter, event string, data []byte) error {
+    if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+        return err
+    }
+    if fl, ok := w.(http.Flusher); ok {
+        fl.Flush()
+    }
+    return nil
+}
+
+// the answer of /payload as a stream (Accept: text/event-stream): "queued" with the position whenever it changes,
+// "running" when a worker takes the job, "result" with the same JSON as the plain answer, and a comment every 15 s so
+// that proxies keep the connection; takes the writer, the request and the queued job, returns when the result is sent
+// or the client leaves (the job then still runs, and its result is dropped)
+func streamJob(w http.ResponseWriter, r *http.Request, jp JobPayload) {
+    id := jp.Request.Id
+    w.Header().Set("Content-Type", "text/event-stream")
+    w.Header().Set("Cache-Control", "no-cache")
+    w.Header().Set("X-Accel-Buffering", "no")
+    w.WriteHeader(http.StatusOK)
+
+    ping := time.NewTicker(15 * time.Second)
+    defer ping.Stop()
+    lastPos, sentRunning := -1, false
+
+    for {
+        changed := Queue.Changed() // before reading the position: a change in between closes it, and the loop reads again
+        pos, running := Queue.Position(id)
+        var err error
+
+        if running && !sentRunning {
+            sentRunning = true
+            err = writeEvent(w, "running", []byte(fmt.Sprintf(`{"id":%q}`, id)))
+        } else if pos > 0 && pos != lastPos {
+            lastPos = pos
+            err = writeEvent(w, "queued", []byte(fmt.Sprintf(`{"id":%q,"position":%d}`, id, pos)))
+        }
+
+        if err != nil {
+            slog.Error("streamJob: could not send an event, the client left", "request.Id", id, "client", r.RemoteAddr, "error", err)
+            return
+        }
+
+        select {
+        case jr := <-jp.JobReady:
+            jr_j, _ := json.Marshal(jr)
+            if err := writeEvent(w, "result", jr_j); err != nil {
+                slog.Error("streamJob: could not send the result to the client", "request.Id", id, "client", r.RemoteAddr, "error", err)
+            }
+            return
+        case <-changed:
+        case <-ping.C:
+            if _, err := fmt.Fprint(w, ": ping\n\n"); err == nil {
+                if fl, ok := w.(http.Flusher); ok {
+                    fl.Flush()
+                }
+            }
+        case <-r.Context().Done():
+            slog.Warn("streamJob: the client left before the result", "request.Id", id, "client", r.RemoteAddr)
+            return
+        }
+    }
 }
 
 func ExecuteCommand(wid int, request JobRequest) ([]byte, int, []byte, []byte) {
@@ -381,7 +468,8 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
         jobid := jobreq.Id
 
         //data seems valid
-        jp := JobPayload{Request: jobreq, JobReady: make(chan JobResult), Queued: time.Now(), Remote: r.RemoteAddr}
+        // JobReady holds one result: the worker never waits on it, also when a streaming client left
+        jp := JobPayload{Request: jobreq, JobReady: make(chan JobResult, 1), Queued: time.Now(), Remote: r.RemoteAddr}
 
         Infof("payloadHandler: sending job [%v] with request.data length:%d to jobs channel (queue length %d), a worker will pick it up\n", jobid, len(jobreq.Data), len(jobs))
 
@@ -390,6 +478,11 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
             slog.Error("payloadHandler: denying request, job queue too large.", "queue_length", len(jobs), "jobid", jobid, "client", r.RemoteAddr)
             w.WriteHeader(http.StatusServiceUnavailable)
             fmt.Fprintf(w, "job queue too large (%d)\n", len(jobs))
+            return
+        }
+
+        if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+            streamJob(w, r, jp)
             return
         }
 

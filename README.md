@@ -25,6 +25,7 @@ Easily convert a legacy CLI application to a multi-instance web service where co
 ## HTTP endpoints
 
 * /payload: where to send cmd input
+* /payload with `Accept: text/event-stream`: the answer is a stream of server-sent events: `queued` (`{"id","position"}`, whenever the position changes), `running` (`{"id"}`), `result` (the same JSON as the plain answer), and a `: ping` comment every 15 s. A client that leaves stops the stream; its job still runs
 * /status: service status (e.g. jobs waiting)
 * /status?id=<id>: where the job with this id is: `position` in the queue (1 = the next a worker takes; 0 when it runs or is unknown), `running`, and the totals of /status
 * /metrics: prometheus metrics

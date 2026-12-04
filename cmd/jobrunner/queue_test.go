@@ -7,7 +7,7 @@ import (
 
 // the positions follow the order of the channel and move up as workers take jobs
 func TestQueuePositions(t *testing.T) {
-    q := JobQueue{running: map[string]int{}}
+    q := NewJobQueue()
     jobs := make(chan JobPayload, 3)
 
     for _, id := range []string{"a", "b", "c"} {
@@ -41,7 +41,7 @@ func TestQueuePositions(t *testing.T) {
 
 // many senders and workers at once: every job is seen in order, and the list ends empty
 func TestQueueConcurrent(t *testing.T) {
-    q := JobQueue{running: map[string]int{}}
+    q := NewJobQueue()
     jobs := make(chan JobPayload, 1000)
     var wg sync.WaitGroup
 
