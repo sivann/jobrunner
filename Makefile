@@ -13,6 +13,9 @@ linux:
 win:
 	 $(MAKE) GOARCH=amd64 GOOS=windows SFX=".exe" build 
 
+test:
+	go test -race ./cmd/jobrunner
+
 clean:
 	go clean
 	rm -f ${BIN}/*

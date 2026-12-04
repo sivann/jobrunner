@@ -26,6 +26,7 @@ Easily convert a legacy CLI application to a multi-instance web service where co
 
 * /payload: where to send cmd input
 * /status: service status (e.g. jobs waiting)
+* /status?id=<id>: where the job with this id is: `position` in the queue (1 = the next a worker takes; 0 when it runs or is unknown), `running`, and the totals of /status
 * /metrics: prometheus metrics
 
 If number of jobs waiting in queue > JOBRUNNER_NUM_WORKERS * 10, the service returns 503 immediately.

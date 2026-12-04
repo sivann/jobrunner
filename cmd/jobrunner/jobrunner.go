@@ -12,6 +12,7 @@ import (
     "os"
     "os/exec"
     "strconv"
+    "sync"
     "sync/atomic"
     "time"
     "strings"
@@ -39,6 +40,15 @@ type StatusResponse struct {
     RunningJobs   int64  `json:"running_jobs"`
     QueueCapacity int    `json:"queue_capacity"`
     TotalJobs     uint64 `json:"total_jobs"`
+}
+
+// the status of one job, for /status?id=: its place in the queue (1 = the next a worker takes), 0 when it runs or is
+// unknown (done, or never sent); the totals as in StatusResponse
+type JobStatusResponse struct {
+    Id       string `json:"id"`
+    Position int    `json:"position"`
+    Running  bool   `json:"running"`
+    StatusResponse
 }
 
 type metrics struct {
@@ -127,6 +137,70 @@ func PrometheusMetrics(reg prometheus.Registerer) *metrics {
     reg.MustRegister(m.TotalJobs)
     reg.MustRegister(m.JobDuration)
     return m
+}
+
+// the order of the jobs in the jobs channel, which a channel does not show: the ids waiting, in the order they went in,
+// and the ids a worker runs; a job enters the list and the channel under the same lock, so the order is the same
+type JobQueue struct {
+    mu      sync.Mutex
+    waiting []string
+    running map[string]int // id -> workers running a job with this id (ids come from the clients and may repeat)
+}
+
+var Queue = JobQueue{running: map[string]int{}}
+
+// puts a job in the channel and its id in the list, if the channel has room; takes the channel and the job, returns
+// false when the queue is full. Under the lock the send does not block: only this function sends, and it checked the room
+func (q *JobQueue) Enqueue(jobs chan JobPayload, jp JobPayload) bool {
+    q.mu.Lock()
+    defer q.mu.Unlock()
+
+    if len(jobs) >= cap(jobs) {
+        return false
+    }
+
+    q.waiting = append(q.waiting, jp.Request.Id)
+    jobs <- jp
+    return true
+}
+
+// a worker took the job with this id from the channel: it leaves the waiting list and counts as running; takes the id
+func (q *JobQueue) Started(id string) {
+    q.mu.Lock()
+    defer q.mu.Unlock()
+
+    for i, w := range q.waiting {
+        if w == id {
+            q.waiting = append(q.waiting[:i], q.waiting[i+1:]...)
+            break
+        }
+    }
+    q.running[id]++
+}
+
+// the worker finished the job with this id; takes the id
+func (q *JobQueue) Done(id string) {
+    q.mu.Lock()
+    defer q.mu.Unlock()
+
+    q.running[id]--
+    if q.running[id] <= 0 {
+        delete(q.running, id)
+    }
+}
+
+// where the job with this id is: its place in the waiting list (1 = next, 0 = not waiting), and whether it runs;
+// takes the id, returns both
+func (q *JobQueue) Position(id string) (int, bool) {
+    q.mu.Lock()
+    defer q.mu.Unlock()
+
+    for i, w := range q.waiting {
+        if w == id {
+            return i + 1, false
+        }
+    }
+    return 0, q.running[id] > 0
 }
 
 func ExecuteCommand(wid int, request JobRequest) ([]byte, int, []byte, []byte) {
@@ -225,6 +299,7 @@ func ExecuteCommand(wid int, request JobRequest) ([]byte, int, []byte, []byte) {
 func worker(wid int, jobs chan JobPayload, m metrics) {
     for {
         jpl := <-jobs
+        Queue.Started(jpl.Request.Id)
         slog.Info("worker: received job", "JobPayload.Request.Id", jpl.Request.Id)
         atomic.AddUint64(&TotalJobs, 1)
 
@@ -232,6 +307,7 @@ func worker(wid int, jobs chan JobPayload, m metrics) {
         m.RunningJobs.Set(float64(atomic.AddInt64(&RunningJobs, 1)))
         result_data, result_status, output_txt, error_txt := ExecuteCommand(wid, jpl.Request)
         m.RunningJobs.Set(float64(atomic.AddInt64(&RunningJobs, -1)))
+        Queue.Done(jpl.Request.Id)
         elapsed := time.Since(start)
         m.JobDuration.WithLabelValues(strconv.Itoa(wid)).Observe(float64(elapsed.Seconds()))
         m.TotalJobs.WithLabelValues(strconv.Itoa(wid)).Inc()
@@ -304,20 +380,18 @@ func payloadHandler(jobs chan JobPayload) http.HandlerFunc {
         */
         jobid := jobreq.Id
 
-        if len(jobs) >= JobQueueCap {
-            slog.Error("payloadHandler: denying request, job queue too large.", "queue_length", len(jobs), "jobid", jobid, "client", r.RemoteAddr)
-            w.WriteHeader(http.StatusServiceUnavailable)
-            fmt.Fprintf(w, "job queue too large (%d)\n", len(jobs))
-            return
-        }
-
         //data seems valid
         jp := JobPayload{Request: jobreq, JobReady: make(chan JobResult), Queued: time.Now(), Remote: r.RemoteAddr}
 
         Infof("payloadHandler: sending job [%v] with request.data length:%d to jobs channel (queue length %d), a worker will pick it up\n", jobid, len(jobreq.Data), len(jobs))
 
-        //send to worker
-        jobs <- jp
+        //send to worker; the capacity (JobQueueCap) is the cap of the channel
+        if !Queue.Enqueue(jobs, jp) {
+            slog.Error("payloadHandler: denying request, job queue too large.", "queue_length", len(jobs), "jobid", jobid, "client", r.RemoteAddr)
+            w.WriteHeader(http.StatusServiceUnavailable)
+            fmt.Fprintf(w, "job queue too large (%d)\n", len(jobs))
+            return
+        }
 
         Infof("payloadHandler: waiting worker result on JobReady[%v]\n", jobid)
 
@@ -342,6 +416,12 @@ func statusHandler(jobs chan JobPayload) http.HandlerFunc {
         sr := StatusResponse{QueuedJobs: len(jobs), RunningJobs: atomic.LoadInt64(&RunningJobs), QueueCapacity: cap(jobs),
             TotalJobs: atomic.LoadUint64(&TotalJobs)}
         sr_j, _ := json.Marshal(sr)
+
+        // /status?id=<id>: where this job is, with the totals
+        if id := r.URL.Query().Get("id"); id != "" {
+            pos, running := Queue.Position(id)
+            sr_j, _ = json.Marshal(JobStatusResponse{Id: id, Position: pos, Running: running, StatusResponse: sr})
+        }
 
         w.Header().Set("Content-Type", "application/json")
         w.WriteHeader(http.StatusOK)
